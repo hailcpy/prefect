@@ -1,9 +1,9 @@
 import dataclasses
 import hashlib
 import json
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Callable, Optional, Union, get_args
+from typing import Any, Callable, Optional, Union, get_args, get_type_hints
 
 import cloudpickle  # type: ignore  # no stubs available
 from pydantic import BaseModel, PlainSerializer
@@ -38,6 +38,16 @@ def _declared_models(annotation: Any) -> set[type]:
     return set()
 
 
+@lru_cache(maxsize=512)
+def _dataclass_annotations(cls: type) -> dict[str, Any]:
+    annotations = {field.name: field.type for field in dataclasses.fields(cls)}
+    try:
+        hints = get_type_hints(cls)
+        return {name: hints[name] for name in annotations}
+    except Exception:
+        return annotations
+
+
 def _nested_models(obj: Any) -> list[Any]:
     """
     List the models and dataclasses in the fields of a model or dataclass, in field
@@ -52,7 +62,7 @@ def _nested_models(obj: Any) -> list[Any]:
     fields = getattr(cls, "__pydantic_fields__", None)
     skipped: set[str] = set()
     if fields is None:
-        annotations = {field.name: field.type for field in dataclasses.fields(obj)}
+        annotations = _dataclass_annotations(cls)
     else:
         annotations = {name: field.annotation for name, field in fields.items()}
         # Leave out what the class itself keeps out of its dump
@@ -72,7 +82,12 @@ def _nested_models(obj: Any) -> list[Any]:
 
     def collect(value: Any, declared: set[type]) -> list[Any]:
         if isinstance(value, dict):
-            return [model for v in value.values() for model in collect(v, declared)]
+            # Sorted like the JSON keys, so that each model stays matched to its key
+            return [
+                model
+                for key in sorted(value, key=repr)
+                for model in collect(value[key], declared)
+            ]
         if isinstance(value, (list, tuple, set, frozenset)):
             return [model for v in value for model in collect(v, declared)]
         if not _is_model(value):
@@ -82,13 +97,13 @@ def _nested_models(obj: Any) -> list[Any]:
         return [value]
 
     values = {name: getattr(obj, name) for name in annotations if hasattr(obj, name)}
-    values.update(getattr(obj, "__pydantic_extra__", None) or {})
-    return [
+    models = [
         model
         for name, value in values.items()
         if name not in skipped
-        for model in collect(value, _declared_models(annotations.get(name)))
+        for model in collect(value, _declared_models(annotations[name]))
     ]
+    return models + collect(getattr(obj, "__pydantic_extra__", None) or {}, set())
 
 
 def _tag_json_lossy_types(obj: Any) -> tuple[Any, bool]:

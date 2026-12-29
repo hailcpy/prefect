@@ -5,7 +5,7 @@ from typing import Annotated, Any, Union
 from unittest.mock import MagicMock
 
 import pytest
-from pydantic import BaseModel, Field, PlainSerializer, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer
 
 from prefect.exceptions import HashError
 from prefect.serializers import JSONSerializer
@@ -159,6 +159,17 @@ class Run:
     optimizer: Optimizer
 
 
+@dataclass
+class StringAnnotatedRun:
+    optimizer: "Optimizer"
+
+
+class Stages(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    optimizers: dict[str, Optimizer] = {}
+
+
 class Job(BaseModel):
     optimizer: Optimizer = Optimizer()
     fallback: Optimizer = Optimizer()
@@ -184,6 +195,16 @@ class TestHashObjectsNestedModels:
                 Job(schedule=[Adam(beta=0.1)]),
                 Job(schedule=[Adam(beta=0.2)]),
                 id="container",
+            ),
+            pytest.param(
+                Stages(optimizers={"train": Adam(beta=0.1), "eval": Adam(beta=0.2)}),
+                Stages(optimizers={"eval": Adam(beta=0.1), "train": Adam(beta=0.2)}),
+                id="dict-keys",
+            ),
+            pytest.param(
+                Stages(train=Adam(), eval=SGD()),
+                Stages(eval=Adam(), train=SGD()),
+                id="extra-fields",
             ),
             pytest.param(Run(Adam()), Run(SGD()), id="dataclass"),
             pytest.param([Job(optimizer=Adam())], [Job(optimizer=SGD())], id="in-list"),
@@ -213,11 +234,27 @@ class TestHashObjectsNestedModels:
             Pipeline(job=Job(optimizer=Adam(beta=0.1)))
         ) != hash_objects(Pipeline(job=Job(optimizer=Adam(beta=0.2))))
 
-    def test_hash_is_unchanged_when_nested_types_match_the_declared_types(self):
-        job = Job(schedule=[Optimizer(lr=0.5)])
+    def test_ignores_dict_insertion_order(self):
+        train, evaluate = Adam(beta=0.1), Adam(beta=0.2)
 
-        assert hash_objects(job) == stable_hash(
-            JSONSerializer(dumps_kwargs={"sort_keys": True}).dumps(((job,), {}))
+        assert hash_objects(
+            Stages(optimizers={"train": train, "eval": evaluate})
+        ) == hash_objects(Stages(optimizers={"eval": evaluate, "train": train}))
+
+    @pytest.mark.parametrize(
+        "obj",
+        [
+            Job(schedule=[Optimizer(lr=0.5)]),
+            Run(Optimizer()),
+            StringAnnotatedRun(Optimizer()),
+        ],
+        ids=["model", "dataclass", "string-annotations"],
+    )
+    def test_hash_is_unchanged_when_nested_types_match_the_declared_types(
+        self, obj: Any
+    ):
+        assert hash_objects(obj) == stable_hash(
+            JSONSerializer(dumps_kwargs={"sort_keys": True}).dumps(((obj,), {}))
         )
 
     def test_ignores_nested_models_that_are_left_out_of_the_dump(self):
