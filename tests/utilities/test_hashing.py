@@ -1,10 +1,14 @@
 import hashlib
 import threading
+from dataclasses import dataclass
+from typing import Annotated, Any, Union
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import BaseModel, Field, PlainSerializer, field_serializer
 
 from prefect.exceptions import HashError
+from prefect.serializers import JSONSerializer
 from prefect.utilities.hashing import file_hash, hash_objects, stable_hash
 
 
@@ -136,3 +140,97 @@ class TestHashObjects:
         data: list[object] = [1]
         data.append(data)
         assert hash_objects(data) is not None
+
+
+class Optimizer(BaseModel):
+    lr: float = 0.1
+
+
+class Adam(Optimizer):
+    beta: float = 0.9
+
+
+class SGD(Optimizer):
+    beta: float = 0.9
+
+
+@dataclass
+class Run:
+    optimizer: Optimizer
+
+
+class Job(BaseModel):
+    optimizer: Optimizer = Optimizer()
+    fallback: Optimizer = Optimizer()
+    schedule: list[Optimizer] = []
+
+
+class TestHashObjectsNestedModels:
+    @pytest.mark.parametrize(
+        "left,right",
+        [
+            pytest.param(
+                Job(optimizer=Adam(beta=0.1)),
+                Job(optimizer=Adam(beta=0.2)),
+                id="subclass-field",
+            ),
+            pytest.param(
+                Job(optimizer=Adam()), Job(optimizer=SGD()), id="subclass-type"
+            ),
+            pytest.param(
+                Job(optimizer=Adam()), Job(fallback=Adam()), id="field-position"
+            ),
+            pytest.param(
+                Job(schedule=[Adam(beta=0.1)]),
+                Job(schedule=[Adam(beta=0.2)]),
+                id="container",
+            ),
+            pytest.param(Run(Adam()), Run(SGD()), id="dataclass"),
+            pytest.param([Job(optimizer=Adam())], [Job(optimizer=SGD())], id="in-list"),
+        ],
+    )
+    def test_distinguishes_nested_models(self, left: Any, right: Any):
+        assert hash_objects(left) != hash_objects(right)
+        assert hash_objects(left) == hash_objects(left)
+
+    def test_distinguishes_union_members_with_equal_fields(self):
+        class Left(BaseModel):
+            value: int = 1
+
+        class Right(BaseModel):
+            value: int = 1
+
+        class Config(BaseModel):
+            side: Union[Left, Right]
+
+        assert hash_objects(Config(side=Left())) != hash_objects(Config(side=Right()))
+
+    def test_distinguishes_deeply_nested_models(self):
+        class Pipeline(BaseModel):
+            job: Job
+
+        assert hash_objects(
+            Pipeline(job=Job(optimizer=Adam(beta=0.1)))
+        ) != hash_objects(Pipeline(job=Job(optimizer=Adam(beta=0.2))))
+
+    def test_hash_is_unchanged_when_nested_types_match_the_declared_types(self):
+        job = Job(schedule=[Optimizer(lr=0.5)])
+
+        assert hash_objects(job) == stable_hash(
+            JSONSerializer(dumps_kwargs={"sort_keys": True}).dumps(((job,), {}))
+        )
+
+    def test_ignores_nested_models_that_are_left_out_of_the_dump(self):
+        class Config(BaseModel):
+            excluded: Optimizer = Field(default=Adam(), exclude=True)
+            annotated: Annotated[Optimizer, PlainSerializer(lambda _: None)] = Adam()
+            decorated: Optimizer = Adam()
+
+            @field_serializer("decorated")
+            def serialize_decorated(self, value: Optimizer) -> None:
+                return None
+
+        other = SGD(beta=0.5)
+        assert hash_objects(Config()) == hash_objects(
+            Config(excluded=other, annotated=other, decorated=other)
+        )

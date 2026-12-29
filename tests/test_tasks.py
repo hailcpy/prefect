@@ -2448,6 +2448,29 @@ class TestCacheFunctionBuiltins:
         assert await tuple_state.result() == "tuple"
         assert await list_state.result() == "list"
 
+    async def test_task_input_hash_distinguishes_nested_model_subclasses(self):
+        class Optimizer(pydantic.BaseModel):
+            name: str = "adam"
+
+        class Adam(Optimizer):
+            beta: float
+
+        class Job(pydantic.BaseModel):
+            optimizer: Optimizer
+
+        @task(cache_key_fn=task_input_hash, persist_result=True)
+        def beta(job):
+            return job.optimizer.beta
+
+        @flow
+        def my_flow():
+            return (
+                beta(Job(optimizer=Adam(beta=0.1))),
+                beta(Job(optimizer=Adam(beta=0.9))),
+            )
+
+        assert my_flow() == (0.1, 0.9)
+
     async def test_task_input_hash_between_flows(
         self,
     ):

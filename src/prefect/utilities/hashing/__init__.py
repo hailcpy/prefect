@@ -1,10 +1,12 @@
+import dataclasses
 import hashlib
 import json
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, Union, get_args
 
 import cloudpickle  # type: ignore  # no stubs available
+from pydantic import BaseModel, PlainSerializer
 
 from prefect.exceptions import HashError
 from prefect.serializers import JSONSerializer
@@ -13,19 +15,89 @@ _md5 = partial(hashlib.md5, usedforsecurity=False)
 
 _TUPLE_TAG = "__tuple__"
 _DICT_TAG = "__dict__"
+_MODEL_TAG = "__model__"
 _JSON_KEY_TYPES = (str, int, float, bool, type(None))
 # JSON payloads always start with `[`, so prefixed tagged payloads can never
 # collide with untagged ones
 _TAGGED_PAYLOAD_PREFIX = b"\x00"
 
 
+def _is_model(obj: Any) -> bool:
+    return isinstance(obj, BaseModel) or (
+        dataclasses.is_dataclass(obj) and not isinstance(obj, type)
+    )
+
+
+def _declared_models(annotation: Any) -> set[type]:
+    if args := get_args(annotation):
+        return {model for arg in args for model in _declared_models(arg)}
+    if isinstance(annotation, type) and (
+        issubclass(annotation, BaseModel) or dataclasses.is_dataclass(annotation)
+    ):
+        return {annotation}
+    return set()
+
+
+def _nested_models(obj: Any) -> list[Any]:
+    """
+    List the models and dataclasses in the fields of a model or dataclass, in field
+    order.
+
+    Pydantic dumps a nested model by its declared field type, which drops its class
+    and any fields that a subclass adds. Models whose class is the only one that the
+    field declares lose nothing, so they are listed as `None`, followed by the models
+    in their own fields.
+    """
+    cls = type(obj)
+    fields = getattr(cls, "__pydantic_fields__", None)
+    skipped: set[str] = set()
+    if fields is None:
+        annotations = {field.name: field.type for field in dataclasses.fields(obj)}
+    else:
+        annotations = {name: field.annotation for name, field in fields.items()}
+        # Leave out what the class itself keeps out of its dump
+        decorators = cls.__pydantic_decorators__
+        if any(s.info.mode == "plain" for s in decorators.model_serializers.values()):
+            return []
+        skipped.update(
+            name
+            for name, field in fields.items()
+            if field.exclude
+            or any(isinstance(item, PlainSerializer) for item in field.metadata)
+        )
+        for serializer in decorators.field_serializers.values():
+            if serializer.info.mode == "plain":
+                names = serializer.info.fields
+                skipped.update(fields if "*" in names else names)
+
+    def collect(value: Any, declared: set[type]) -> list[Any]:
+        if isinstance(value, dict):
+            return [model for v in value.values() for model in collect(v, declared)]
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [model for v in value for model in collect(v, declared)]
+        if not _is_model(value):
+            return []
+        if declared == {type(value)}:
+            return [None, *_nested_models(value)]
+        return [value]
+
+    values = {name: getattr(obj, name) for name in annotations if hasattr(obj, name)}
+    values.update(getattr(obj, "__pydantic_extra__", None) or {})
+    return [
+        model
+        for name, value in values.items()
+        if name not in skipped
+        for model in collect(value, _declared_models(annotations.get(name)))
+    ]
+
+
 def _tag_json_lossy_types(obj: Any) -> tuple[Any, bool]:
     """
-    Recursively tag tuples and dicts with non-string keys so that values JSON would
-    otherwise conflate (e.g. `(1, 2)` and `[1, 2]`, `{1: "a"}` and `{"1": "a"}`)
-    serialize differently.
+    Recursively tag tuples, dicts with non-string keys, and models that contain models
+    of an undeclared type so that values JSON would otherwise conflate (e.g. `(1, 2)`
+    and `[1, 2]`, `{1: "a"}` and `{"1": "a"}`) serialize differently.
 
-    Returns the tagged value and whether any tuple or non-string-key dict was found.
+    Returns the tagged value and whether any such value was found.
     """
     if isinstance(obj, tuple):
         items = [_tag_json_lossy_types(item) for item in obj]
@@ -37,7 +109,7 @@ def _tag_json_lossy_types(obj: Any) -> tuple[Any, bool]:
         if all(isinstance(key, str) for key in obj):
             tagged = {key: _tag_json_lossy_types(value) for key, value in obj.items()}
             lossy = any(lossy for _, lossy in tagged.values())
-            if len(obj) == 1 and next(iter(obj)) in (_TUPLE_TAG, _DICT_TAG):
+            if len(obj) == 1 and next(iter(obj)) in (_TUPLE_TAG, _DICT_TAG, _MODEL_TAG):
                 # Escape dicts that look like tags so they can't collide with them
                 return {_DICT_TAG: [[key, v] for key, (v, _) in tagged.items()]}, lossy
             return {key: v for key, (v, _) in tagged.items()}, lossy
@@ -52,6 +124,11 @@ def _tag_json_lossy_types(obj: Any) -> tuple[Any, bool]:
         return {
             _DICT_TAG: [[key, _tag_json_lossy_types(value)[0]] for key, value in items]
         }, True
+    if _is_model(obj):
+        nested = _nested_models(obj)
+        if any(model is not None for model in nested):
+            tagged = [_tag_json_lossy_types(model)[0] for model in nested]
+            return {_MODEL_TAG: [obj, tagged]}, True
     return obj, False
 
 
